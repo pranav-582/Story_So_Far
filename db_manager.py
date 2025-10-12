@@ -206,6 +206,31 @@ class PgVectorDB:
             )
             return cur.fetchone()[0]
     
+    def get_formatted_conversation_history(self, session_id: str, limit: int = 10) -> str:
+        """Get formatted conversation history for LLM context (last N messages)."""
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                'SELECT role, pgp_sym_decrypt(content::bytea, %s) as content '
+                'FROM "Message" WHERE session_id = %s '
+                'ORDER BY "timestamp" DESC LIMIT %s',
+                (ENCRYPTION_KEY, uuid.UUID(session_id), limit)
+            )
+            messages = list(cur.fetchall())
+            
+        if not messages:
+            return ""
+        
+        # Reverse to get chronological order
+        messages.reverse()
+        
+        formatted = []
+        for msg in messages:
+            role = msg['role'].capitalize()
+            content = msg['content']
+            formatted.append(f"{role}: {content}")
+        
+        return "\n".join(formatted)
+    
     def delete_session(self, session_id: str):
         """Delete a chat session (cascades to messages, documents, and chunks)."""
         with self.conn.cursor() as cur:
@@ -215,3 +240,217 @@ class PgVectorDB:
             )
             self.conn.commit()
     
+    # ==================== DOCUMENT & CHUNK OPERATIONS ====================
+    
+    @staticmethod
+    def calculate_text_similarity(text1: str, text2: str) -> float:
+        """Calculate similarity between two texts using SequenceMatcher (fast)."""
+        from difflib import SequenceMatcher
+        return SequenceMatcher(None, text1, text2).ratio()
+    
+    def find_duplicate_in_session(self, session_id: str, first_two_chunks: List[str]) -> bool:
+        """
+        Check if duplicate document exists in the CURRENT session only.
+        Returns True if duplicate found, False otherwise.
+        Used to prevent re-uploading same document in same session.
+        """
+        if len(first_two_chunks) < 2:
+            return False
+        
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Get all documents in this specific session
+            cur.execute('''
+                SELECT document_id 
+                FROM "Document" 
+                WHERE session_id = %s
+            ''', (uuid.UUID(session_id),))
+            
+            document_ids = [row['document_id'] for row in cur.fetchall()]
+            
+            # For each document in this session, get first 2 chunks and compare
+            for doc_id in document_ids:
+                cur.execute('''
+                    SELECT chunk_text 
+                    FROM "DocumentChunk" 
+                    WHERE document_id = %s 
+                    ORDER BY chunk_index ASC 
+                    LIMIT 2
+                ''', (doc_id,))
+                
+                existing_chunks = [row['chunk_text'] for row in cur.fetchall()]
+                
+                if len(existing_chunks) < 2:
+                    continue
+                
+                # Compare both chunks
+                sim1 = self.calculate_text_similarity(first_two_chunks[0], existing_chunks[0])
+                sim2 = self.calculate_text_similarity(first_two_chunks[1], existing_chunks[1])
+                
+                avg_similarity = (sim1 + sim2) / 2
+                
+                if avg_similarity >= 0.90:
+                    return True  # Duplicate found in this session
+        
+        return False  # No duplicate in this session
+    
+    def find_duplicate_document(self, user_id: str, first_two_chunks: List[str]) -> Optional[str]:
+        """
+        Find duplicate document by comparing first 2 chunks with 90% similarity threshold.
+        Returns document_id if duplicate found, None otherwise.
+        """
+        if len(first_two_chunks) < 2:
+            return None
+        
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Get all documents for this user
+            cur.execute('''
+                SELECT DISTINCT d.document_id 
+                FROM "Document" d
+                JOIN "ChatSession" cs ON d.session_id = cs.session_id
+                WHERE cs.user_id = %s
+            ''', (uuid.UUID(user_id),))
+            
+            document_ids = [row['document_id'] for row in cur.fetchall()]
+            
+            # For each document, get first 2 chunks and compare
+            for doc_id in document_ids:
+                cur.execute('''
+                    SELECT chunk_text 
+                    FROM "DocumentChunk" 
+                    WHERE document_id = %s 
+                    ORDER BY chunk_index ASC 
+                    LIMIT 2
+                ''', (doc_id,))
+                
+                existing_chunks = [row['chunk_text'] for row in cur.fetchall()]
+                
+                if len(existing_chunks) < 2:
+                    continue
+                
+                # Compare both chunks
+                sim1 = self.calculate_text_similarity(first_two_chunks[0], existing_chunks[0])
+                sim2 = self.calculate_text_similarity(first_two_chunks[1], existing_chunks[1])
+                
+                avg_similarity = (sim1 + sim2) / 2
+                
+                if avg_similarity >= 0.90:
+                    return str(doc_id)
+        
+        return None
+    
+    def create_document_with_chunks(self, session_id: str, file_name: str, 
+                                   chunks: List, embeddings: List, status: str = "EMBEDDED") -> str:
+        """
+        Create a Document record and store all chunks with embeddings in a transaction.
+        Returns document_id.
+        
+        Args:
+            chunks: List of Document objects from tokenizer
+            embeddings: List of numpy arrays from embedder
+        """
+        with self.conn.cursor() as cur:
+            # Create Document record (without storage_path)
+            cur.execute('''
+                INSERT INTO "Document" (session_id, file_name, status)
+                VALUES (%s, %s, %s)
+                RETURNING document_id
+            ''', (uuid.UUID(session_id), file_name, status))
+            
+            document_id = cur.fetchone()[0]
+            
+            # Insert all chunks with embeddings
+            for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+                chunk_text = chunk.page_content
+                metadata = Json(chunk.metadata) if chunk.metadata else None
+                embedding_list = embedding.tolist() if hasattr(embedding, 'tolist') else list(embedding)
+                
+                cur.execute('''
+                    INSERT INTO "DocumentChunk" 
+                    (document_id, chunk_text, embedding, chunk_index, metadata)
+                    VALUES (%s, %s, %s, %s, %s)
+                ''', (document_id, chunk_text, embedding_list, idx, metadata))
+            
+            self.conn.commit()
+            return str(document_id)
+    
+    def link_document_to_session(self, document_id: str, session_id: str, file_name: str) -> str:
+        """
+        Create a new Document record that points to existing chunks (for duplicate detection).
+        Returns the new document_id.
+        """
+        with self.conn.cursor() as cur:
+            cur.execute('''
+                INSERT INTO "Document" (session_id, file_name, status)
+                VALUES (%s, %s, %s)
+                RETURNING document_id
+            ''', (uuid.UUID(session_id), file_name, "DUPLICATE"))
+            
+            new_document_id = cur.fetchone()[0]
+            
+            # Copy chunk references from original document
+            cur.execute('''
+                INSERT INTO "DocumentChunk" (document_id, chunk_text, embedding, chunk_index, metadata)
+                SELECT %s, chunk_text, embedding, chunk_index, metadata
+                FROM "DocumentChunk"
+                WHERE document_id = %s
+            ''', (new_document_id, uuid.UUID(document_id)))
+            
+            self.conn.commit()
+            return str(new_document_id)
+    
+    def get_session_document_chunks(self, session_id: str) -> tuple:
+        """
+        Get all chunks and embeddings for documents in a session.
+        Returns (chunks, embeddings) where chunks is List[Document] and embeddings is List[np.ndarray].
+        """
+        from langchain.docstore.document import Document
+        import numpy as np
+        
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute('''
+                SELECT dc.chunk_text, dc.embedding, dc.metadata
+                FROM "DocumentChunk" dc
+                JOIN "Document" d ON dc.document_id = d.document_id
+                WHERE d.session_id = %s
+                ORDER BY d.document_id, dc.chunk_index
+            ''', (uuid.UUID(session_id),))
+            
+            rows = cur.fetchall()
+            
+            chunks = []
+            embeddings = []
+            
+            for row in rows:
+                # Reconstruct Document object
+                metadata = dict(row['metadata']) if row['metadata'] else {}
+                chunk = Document(page_content=row['chunk_text'], metadata=metadata)
+                chunks.append(chunk)
+                
+                # Convert embedding to numpy array
+                embedding = np.array(row['embedding'])
+                embeddings.append(embedding)
+            
+            return chunks, embeddings
+    
+    def search_similar_chunks_pgvector(self, query_embedding: List[float], 
+                                      session_id: str, top_k: int = 5) -> List[Dict]:
+        """
+        Search for similar chunks using pgvector cosine distance within current session.
+        Returns list of dicts with chunk_text, metadata, and similarity score.
+        """
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Use pgvector's <=> operator for cosine distance
+            # Lower distance = more similar, so we ORDER BY distance ASC
+            cur.execute('''
+                SELECT dc.chunk_text, dc.metadata, 
+                       (1 - (dc.embedding <=> %s::vector)) as similarity
+                FROM "DocumentChunk" dc
+                JOIN "Document" d ON dc.document_id = d.document_id
+                WHERE d.session_id = %s
+                ORDER BY dc.embedding <=> %s::vector ASC
+                LIMIT %s
+            ''', (query_embedding, uuid.UUID(session_id), query_embedding, top_k))
+            
+            return [dict(row) for row in cur.fetchall()]
+    
+
