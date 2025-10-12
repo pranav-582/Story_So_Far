@@ -6,7 +6,6 @@ from docs_analyzer import is_legal_document
 from auth import require_authentication, logout
 from offline_llm import OfflineLLM
 from online_llm import OnlineLLM
-from redis_manager import RedisConversationMemory
 
 # Check authentication first (before anything else)
 require_authentication()
@@ -49,16 +48,6 @@ st.markdown("""
         background-color: #218838 !important;
         border-color: #1e7e34 !important;
     }
-    /* Red button for End Chat */
-    button:has(p:contains("🔴 End Chat")) {
-        background-color: #dc3545 !important;
-        border-color: #dc3545 !important;
-        color: white !important;
-    }
-    button:has(p:contains("🔴 End Chat")):hover {
-        background-color: #c82333 !important;
-        border-color: #bd2130 !important;
-    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -73,8 +62,6 @@ if "use_online_model" not in st.session_state:
     st.session_state.use_online_model = True  # Default to online
 if "use_offline_model" not in st.session_state:
     st.session_state.use_offline_model = False
-if "redis_memory" not in st.session_state:
-    st.session_state.redis_memory = RedisConversationMemory()
 if "page" not in st.session_state:
     st.session_state.page = "main"
 
@@ -97,8 +84,7 @@ with st.sidebar:
         )
         db.close()
         
-        # Clear current chat
-        st.session_state.redis_memory.clear_conversation(st.session_state.current_session_id)
+        # Clear current chat and switch to new session
         st.session_state.current_session_id = new_session_id
         st.session_state.messages = []
         st.session_state.chunks = None
@@ -150,6 +136,10 @@ with st.sidebar:
                             
                             # Get messages from database
                             messages = db.get_session_messages(session_id)
+                            
+                            # Get document chunks and embeddings from database
+                            chunks, embeddings = db.get_session_document_chunks(session_id)
+                            
                             db.close()
                             
                             # Update session state
@@ -158,8 +148,8 @@ with st.sidebar:
                                 {"role": msg['role'], "content": msg['content']} 
                                 for msg in messages
                             ]
-                            st.session_state.chunks = None
-                            st.session_state.embeddings = None
+                            st.session_state.chunks = chunks if chunks else None
+                            st.session_state.embeddings = embeddings if embeddings else None
                             st.session_state.page = "main"
                             st.rerun()
                 
@@ -224,8 +214,6 @@ if st.session_state.page == "settings":
                 for session in sessions:
                     session_id = str(session['session_id'])
                     db.delete_session(session_id)
-                    # Also clear from Redis
-                    st.session_state.redis_memory.clear_conversation(session_id)
                 
                 # Create a new session for the user
                 new_session_id = db.create_chat_session(st.session_state.user_id, "Session 1")
@@ -292,13 +280,16 @@ else:
                 with st.spinner("Processing documents..."):
                     try:
                         import os
+                        from db_manager import PgVectorDB
+                        
                         api_key = os.getenv("GROQ_API_KEY")
                         
                         if not api_key:
                             st.error("GROQ_API_KEY not found. Please set it in your .env file.")
                         else:
-                            all_chunks = []
+                            db = PgVectorDB()
                             first_legal_doc = None
+                            processed_count = 0
                             
                             for uploaded_file in uploaded_files:
                                 # Check if it's a legal document
@@ -308,40 +299,94 @@ else:
                                 # Reset file pointer to beginning after analysis
                                 uploaded_file.seek(0)
                                 
-                                if classification == "yes":
-                                    # It's legal, proceed to tokenization
-                                    st.info(f"✓ {uploaded_file.name} is a legal document. Processing...")
-                                    
-                                    # Store first legal document name for session title
-                                    if first_legal_doc is None:
-                                        first_legal_doc = uploaded_file.name.replace('.pdf', '').replace('.PDF', '')
-                                    
-                                    chunks = process_document(uploaded_file)
-                                    all_chunks.extend(chunks)
-                                else:
-                                    # Not legal, skip or show error
+                                if classification != "yes":
                                     st.error(f"✗ '{uploaded_file.name}' is not a legal document. Skipping...")
-                            
-                            if all_chunks:
-                                st.session_state.chunks = all_chunks
+                                    continue
                                 
-                                # Create embeddings for all chunks
-                                with st.spinner("Creating embeddings..."):
-                                    embeddings = create_embeddings(all_chunks)
+                                # It's legal, proceed to processing
+                                st.info(f"✓ {uploaded_file.name} is a legal document. Processing...")
+                                
+                                # Store first legal document name for session title
+                                if first_legal_doc is None:
+                                    first_legal_doc = uploaded_file.name.replace('.pdf', '').replace('.PDF', '')
+                                
+                                # Tokenize document
+                                with st.spinner(f"Tokenizing {uploaded_file.name}..."):
+                                    chunks = process_document(uploaded_file)
+                                
+                                if not chunks or len(chunks) < 2:
+                                    st.warning(f"⚠️ {uploaded_file.name} has too few chunks. Skipping...")
+                                    continue
+                                
+                                # Check for duplicates using first 2 chunks
+                                first_two_texts = [chunks[0].page_content, chunks[1].page_content]
+                                
+                                # FIRST: Check if already uploaded in THIS session
+                                is_duplicate_in_session = db.find_duplicate_in_session(
+                                    st.session_state.current_session_id,
+                                    first_two_texts
+                                )
+                                
+                                if is_duplicate_in_session:
+                                    # Already in this session - skip completely
+                                    st.warning(f"⚠️ {uploaded_file.name} is already uploaded in this session. Skipping...")
+                                    continue
+                                
+                                # SECOND: Check if exists in OTHER sessions (for this user)
+                                duplicate_doc_id = db.find_duplicate_document(
+                                    st.session_state.user_id, 
+                                    first_two_texts
+                                )
+                                
+                                if duplicate_doc_id:
+                                    # Duplicate found in another session - reuse chunks
+                                    st.info(f"📋 Duplicate detected! Reusing existing document...")
+                                    new_doc_id = db.link_document_to_session(
+                                        duplicate_doc_id,
+                                        st.session_state.current_session_id,
+                                        uploaded_file.name
+                                    )
+                                    st.success(f"✅ Linked duplicate document: {uploaded_file.name}")
+                                else:
+                                    # New document - create embeddings and store
+                                    with st.spinner(f"Creating embeddings for {uploaded_file.name}..."):
+                                        embeddings = create_embeddings(chunks)
+                                    
+                                    with st.spinner(f"Saving to database..."):
+                                        doc_id = db.create_document_with_chunks(
+                                            st.session_state.current_session_id,
+                                            uploaded_file.name,
+                                            chunks,
+                                            embeddings,
+                                            status="EMBEDDED"
+                                        )
+                                    st.success(f"✅ Stored new document: {uploaded_file.name}")
+                                
+                                processed_count += 1
+                            
+                            # Update session title with first document name
+                            if first_legal_doc:
+                                db.update_session_title(st.session_state.current_session_id, first_legal_doc)
+                            
+                            # Load all chunks and embeddings for current session into memory
+                            if processed_count > 0:
+                                with st.spinner("Loading documents into session..."):
+                                    chunks, embeddings = db.get_session_document_chunks(
+                                        st.session_state.current_session_id
+                                    )
+                                    st.session_state.chunks = chunks
                                     st.session_state.embeddings = embeddings
                                 
-                                # Update session title with first document name
-                                if first_legal_doc:
-                                    from db_manager import PgVectorDB
-                                    db = PgVectorDB()
-                                    db.update_session_title(st.session_state.current_session_id, first_legal_doc)
-                                    db.close()
-                                
-                                st.success(f"✅ Processed {len(all_chunks)} chunks from legal documents")
+                                st.success(f"🎉 Processed {processed_count} document(s) with {len(chunks)} total chunks!")
                             else:
-                                st.warning("No legal documents were found to process.")
+                                st.warning("No legal documents were successfully processed.")
+                            
+                            db.close()
+                            
                     except Exception as e:
                         st.error(f"Error processing documents: {str(e)}")
+                        import traceback
+                        st.error(traceback.format_exc())
 
     st.divider()
 
@@ -362,68 +407,27 @@ else:
                 
                 st.markdown(message["content"])
 
-    # End Chat button above chat input
-    col1, col2 = st.columns([5, 1])
-    with col2:
-        if st.button("🔴 End Chat", use_container_width=True):
-            try:
-                from db_manager import PgVectorDB
-                
-                # Get all messages from Redis
-                redis_messages = st.session_state.redis_memory.get_conversation_history(
-                    st.session_state.current_session_id
-                )
-                
-                if redis_messages:
-                    # Save to PostgreSQL
-                    db = PgVectorDB()
-                    
-                    # Check if already saved
-                    existing_count = db.get_message_count(st.session_state.current_session_id)
-                    
-                    if existing_count > 0:
-                        st.warning(f"⚠️ This chat was already saved ({existing_count} messages in database).")
-                        db.close()
-                    else:
-                        count = db.save_redis_messages_to_db(
-                            st.session_state.current_session_id, 
-                            redis_messages
-                        )
-                        
-                        # Update session activity
-                        db.update_session_activity(st.session_state.current_session_id)
-                        
-                        # Create new session for next chat
-                        existing_sessions = db.get_user_sessions(st.session_state.user_id)
-                        session_number = len(existing_sessions) + 1
-                        new_session_id = db.create_chat_session(
-                            st.session_state.user_id, 
-                            f"Session {session_number}"
-                        )
-                        
-                        db.close()
-                        
-                        # Clear Redis conversation
-                        st.session_state.redis_memory.clear_conversation(st.session_state.current_session_id)
-                        
-                        # Update session state
-                        st.session_state.current_session_id = new_session_id
-                        st.session_state.messages = []
-                        st.session_state.chunks = None
-                        st.session_state.embeddings = None
-                        
-                        st.success(f"✅ Chat ended! Saved {count} messages to database. New session started.")
-                        st.rerun()
-                else:
-                    st.info("No messages to save. Start chatting first!")
-                    
-            except Exception as e:
-                st.error(f"Error saving chat: {str(e)}")
+
 
     # Chat input
     if prompt := st.chat_input("Chat with the legal docs"):
         # Add user message to chat
         st.session_state.messages.append({"role": "user", "content": prompt})
+        
+        # Save user message to database immediately
+        try:
+            from db_manager import PgVectorDB
+            db = PgVectorDB()
+            db.insert_message(
+                session_id=st.session_state.current_session_id,
+                role="user",
+                content=prompt,
+                retrieved_chunk_ids=None
+            )
+            db.update_session_activity(st.session_state.current_session_id)
+            db.close()
+        except Exception as e:
+            st.error(f"Error saving user message: {str(e)}")
         
         # Display user message
         with st.chat_message("user"):
@@ -431,29 +435,85 @@ else:
         
         # Generate assistant response
         with st.chat_message("assistant"):
-            if st.session_state.chunks is None or st.session_state.embeddings is None:
-                response = "Please upload and process some legal documents first using the upload section above."
+            # Check if documents exist (either in session state or database)
+            has_documents = False
+            if st.session_state.chunks is not None and len(st.session_state.chunks) > 0:
+                has_documents = True
+            else:
+                # Try loading from database if not in session state
+                try:
+                    from db_manager import PgVectorDB
+                    db = PgVectorDB()
+                    chunks, embeddings = db.get_session_document_chunks(st.session_state.current_session_id)
+                    db.close()
+                    if chunks and len(chunks) > 0:
+                        st.session_state.chunks = chunks
+                        st.session_state.embeddings = embeddings
+                        has_documents = True
+                except:
+                    pass
+            
+            if not has_documents:
+                response = "📄 Please upload document first to get legal insights."
                 st.markdown(response)
+                
+                # Add to session messages and save to database
+                st.session_state.messages.append({"role": "assistant", "content": response})
+                try:
+                    from db_manager import PgVectorDB
+                    db = PgVectorDB()
+                    db.insert_message(
+                        session_id=st.session_state.current_session_id,
+                        role="assistant",
+                        content=response,
+                        retrieved_chunk_ids=None
+                    )
+                    db.update_session_activity(st.session_state.current_session_id)
+                    db.close()
+                except Exception as e:
+                    st.error(f"Error saving message: {str(e)}")
+                    
             elif not st.session_state.use_online_model and not st.session_state.use_offline_model:
                 response = "Please select at least one model from the options above."
                 st.markdown(response)
+                
+                # Add to session messages and save to database
+                st.session_state.messages.append({"role": "assistant", "content": response})
+                try:
+                    from db_manager import PgVectorDB
+                    db = PgVectorDB()
+                    db.insert_message(
+                        session_id=st.session_state.current_session_id,
+                        role="assistant",
+                        content=response,
+                        retrieved_chunk_ids=None
+                    )
+                    db.update_session_activity(st.session_state.current_session_id)
+                    db.close()
+                except Exception as e:
+                    st.error(f"Error saving message: {str(e)}")
             else:
-                # Use retriever to find top relevant chunks
+                # Use retriever to find top relevant chunks from database
                 with st.spinner("Searching documents..."):
                     top_results = retrieve_top_chunks(
                         prompt, 
-                        st.session_state.chunks, 
-                        st.session_state.embeddings, 
+                        st.session_state.current_session_id, 
                         top_k=5
                     )
                 
-                # Get conversation history from Redis
+                # Get conversation history from Database
                 conversation_history = None
-                if st.session_state.redis_memory.check_connection():
-                    conversation_history = st.session_state.redis_memory.get_formatted_history(
+                try:
+                    from db_manager import PgVectorDB
+                    db = PgVectorDB()
+                    conversation_history = db.get_formatted_conversation_history(
                         st.session_state.current_session_id, 
                         limit=5
                     )
+                    db.close()
+                except Exception as e:
+                    # If error loading history, continue without it
+                    pass
                 
                 # Check which models to use
                 use_both = st.session_state.use_online_model and st.session_state.use_offline_model
@@ -534,41 +594,48 @@ else:
                     with st.expander(f"📄 Source {i}: {chunk.metadata.get('source', 'Unknown')} (Page {chunk.metadata.get('page', 'N/A')}) - Similarity: {score:.3f}"):
                         st.markdown(chunk.page_content)
         
-        # Add assistant response to chat
-        st.session_state.messages.append({"role": "assistant", "content": response})
-        
-        # Save conversation to Redis - save separately for each model
-        if st.session_state.redis_memory.check_connection():
-            # Save user message
-            st.session_state.redis_memory.add_message(
-                st.session_state.current_session_id, 
-                "user", 
-                prompt
-            )
+        # Add assistant response to chat (only if response is defined)
+        if 'response' in locals():
+            st.session_state.messages.append({"role": "assistant", "content": response})
             
-            # Save model responses with specific roles
-            if use_both:
-                # Save Groq response
-                st.session_state.redis_memory.add_message(
-                    st.session_state.current_session_id, 
-                    "groq", 
-                    online_response
-                )
-                # Save Ollama response
-                st.session_state.redis_memory.add_message(
-                    st.session_state.current_session_id, 
-                    "ollama", 
-                    offline_response
-                )
-            elif st.session_state.use_online_model:
-                st.session_state.redis_memory.add_message(
-                    st.session_state.current_session_id, 
-                    "groq", 
-                    response
-                )
-            elif st.session_state.use_offline_model:
-                st.session_state.redis_memory.add_message(
-                    st.session_state.current_session_id, 
-                    "ollama", 
-                    response
-                )
+            # Save assistant message(s) to database immediately (only for LLM responses)
+            if has_documents and (st.session_state.use_online_model or st.session_state.use_offline_model):
+                try:
+                    from db_manager import PgVectorDB
+                    db = PgVectorDB()
+                    
+                    # Save model responses with specific roles to DB
+                    if use_both:
+                        # Save Groq response
+                        db.insert_message(
+                            session_id=st.session_state.current_session_id,
+                            role="groq",
+                            content=online_response,
+                            retrieved_chunk_ids=None
+                        )
+                        # Save Ollama response
+                        db.insert_message(
+                            session_id=st.session_state.current_session_id,
+                            role="ollama",
+                            content=offline_response,
+                            retrieved_chunk_ids=None
+                        )
+                    elif st.session_state.use_online_model:
+                        db.insert_message(
+                            session_id=st.session_state.current_session_id,
+                            role="groq",
+                            content=response,
+                            retrieved_chunk_ids=None
+                        )
+                    elif st.session_state.use_offline_model:
+                        db.insert_message(
+                            session_id=st.session_state.current_session_id,
+                            role="ollama",
+                            content=response,
+                            retrieved_chunk_ids=None
+                        )
+                    
+                    db.update_session_activity(st.session_state.current_session_id)
+                    db.close()
+                except Exception as e:
+                    st.error(f"Error saving assistant message: {str(e)}")
