@@ -71,9 +71,9 @@ Data model (high-level): User → ChatSession → Document → DocumentChunk, Me
 
 ### Architecture Diagram
 
-The following diagram shows the high-level workflow for document processing and chat Q&A. Place the `docs/architecture.png` file in the `docs/` folder to display the diagram here.
+The following diagram shows the high-level workflow for document processing and chat Q&A. 
 
-![Architecture Diagram](docs/architecture.png)
+![Architecture Diagram](architecture.png)
 
 ---
 
