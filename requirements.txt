@@ -1,0 +1,17 @@
+langchain 
+langchain-text-splitters 
+langchain-community
+PyPDF2
+pypdf2
+tiktoken
+streamlit
+sentence-transformers
+groq
+psycopg2-binary
+pgvector
+bcrypt
+python-dotenv
+
+
+
+
