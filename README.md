@@ -130,5 +130,3 @@ Please open issues for bugs and feature requests.
 This project is released under the MIT License. See `LICENSE` for details.
 
 ---
-
-If you'd like, I can add badges, screenshots, or expand sections (deployment, Docker, systemd, CI). What would you like next?
